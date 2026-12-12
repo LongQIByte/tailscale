@@ -59,6 +59,10 @@ const (
 	lossMitFlagSmallDup      = 1 << 1
 	lossMitFlagArqEnabled    = 1 << 2
 	lossMitFlagBypassReorder = 1 << 3
+	// Bits 4..5 encode (dupCopies - 1) in [0..3] so receivers can compute true
+	// raw channel loss even while small-packet duplication masks packet drops.
+	lossMitFlagDupShift = 4
+	lossMitFlagDupMask  = 0x3 << lossMitFlagDupShift
 
 	lossMitCapDupSmall    = 1 << 0
 	lossMitCapSelectiveAQ = 1 << 1
@@ -80,11 +84,11 @@ const (
 	lossMitGapThreshold  = 3 // tolerate minor natural UDP reordering before fast-retransmitting
 	lossMitMaxRetries    = 3
 	lossMitMaxPktAge     = 350 * time.Millisecond
-	lossMitMinRetransGap = 35 * time.Millisecond
-	lossMitMaxHoldCap    = 220 * time.Millisecond
-	lossMitMinHold       = 125 * time.Millisecond
+	lossMitMinRetransGap = 15 * time.Millisecond
+	lossMitMaxHoldCap    = 200 * time.Millisecond
+	lossMitMinHold       = 35 * time.Millisecond
 	lossMitProbeInterval = 5 * time.Second
-	lossMitTickInterval  = 10 * time.Millisecond
+	lossMitTickInterval  = 4 * time.Millisecond
 	lossMitIdleStopAfter = 30 * time.Second
 
 	receiveLossMitName = "ReceiveLossMit"
@@ -215,6 +219,7 @@ type peerLossMit struct {
 	txHighAcked        uint32
 	peerRxLossPermille atomic.Uint32 // reported by peer's ACK (0..1000)
 	srttMs             int64         // smoothed RTT estimate in ms
+	srttInit           bool
 
 	// RX state (protected by rxMu).
 	rxMu            sync.Mutex
@@ -230,11 +235,13 @@ type peerLossMit struct {
 	rxLastAckSent   mono.Time
 
 	// Inbound loss estimator (protected by rxMu).
-	rxWinStartSeq   uint32
-	rxWinUniquePkts uint32
-	rxWinSamples    uint32
-	rxWinLastTime   mono.Time
-	rxLossPermille  atomic.Uint32 // 0..1000
+	rxWinStartSeq        uint32
+	rxWinUniquePkts      uint32
+	rxWinDupCopiesSent   uint32 // sum of extra (copies-1) advertised by non-retrans pkts in window
+	rxWinArrivedCopies   uint32 // total non-retrans wire copies received in window (incl. dups)
+	rxWinSamples         uint32
+	rxWinLastTime        mono.Time
+	rxLossPermille       atomic.Uint32 // 0..1000
 }
 
 func newPeerLossMit(ep *endpoint, mode lossMitMode) *peerLossMit {
@@ -415,7 +422,11 @@ func (lm *peerLossMit) dupCopiesForSmall(lossPermille uint16) int {
 	}
 }
 
-func (lm *peerLossMit) shouldUseARQ(lossPermille uint16) bool {
+func (lm *peerLossMit) outboundLossPermille() uint16 {
+	return uint16(lm.peerRxLossPermille.Load())
+}
+
+func (lm *peerLossMit) shouldUseARQ(outboundLossPermille uint16) bool {
 	if lm.mode == lossMitDupOnly {
 		return false
 	}
@@ -428,8 +439,10 @@ func (lm *peerLossMit) shouldUseARQ(lossPermille uint16) bool {
 	if lm.mode == lossMitOn || peerForceOn {
 		return true
 	}
-	// In auto mode, activate bounded selective-ARQ when measured loss >= 1.0%.
-	return lossPermille >= 10
+	// In auto mode, Tier 1 (small-packet ACK duplication) handles asymmetric/moderate loss
+	// with 0ms reorder hold; engage Tier 2 (bounded selective-ARQ) only when OUR outbound
+	// forward path suffers severe sustained loss (>= 12%) where kernel BBR alone degrades.
+	return outboundLossPermille >= 120
 }
 
 // sendBatch attempts to transmit WireGuard packets in buffs via loss-mitigation
@@ -453,9 +466,11 @@ func (lm *peerLossMit) sendBatch(addr epAddr, buffs [][]byte, offset int) (handl
 	sendList := toSend[:0]
 
 	lm.txMu.Lock()
-	lossPermille := lm.effectiveLossPermille()
-	useARQ := lm.shouldUseARQ(lossPermille)
-	smallDup := lm.dupCopiesForSmall(lossPermille)
+	// Use OUR outbound loss rate (as measured and reported back by the peer) so asymmetric
+	// reverse-path loss never needlessly engages forward reorder buffering.
+	outboundLoss := lm.outboundLossPermille()
+	useARQ := lm.shouldUseARQ(outboundLoss)
+	smallDup := lm.dupCopiesForSmall(outboundLoss)
 
 	for _, raw := range buffs {
 		wg := raw[offset:]
@@ -479,8 +494,9 @@ func (lm *peerLossMit) sendBatch(addr epAddr, buffs [][]byte, offset int) (handl
 		}
 		copies := 1
 		if isSmall && smallDup > 1 {
-			copies = smallDup
+			copies = min(smallDup, 4)
 			flags |= lossMitFlagSmallDup
+			flags |= byte(copies-1) << lossMitFlagDupShift
 		}
 
 		totalLen := lossMitDataHeaderLen + len(wg)
@@ -636,8 +652,13 @@ func (lm *peerLossMit) handleAck(b []byte, ipp netip.AddrPort, now mono.Time) {
 			slot.acked = true
 			if slot.retries == 0 {
 				rtt := now.Sub(slot.sentAt).Milliseconds()
-				if rtt >= 10 && rtt <= 500 {
-					lm.srttMs = (lm.srttMs*7 + rtt) / 8
+				if rtt >= 4 && rtt <= 500 {
+					if !lm.srttInit {
+						lm.srttMs = rtt
+						lm.srttInit = true
+					} else {
+						lm.srttMs = (lm.srttMs*7 + rtt) / 8
+					}
 				}
 			}
 		}
@@ -651,7 +672,7 @@ func (lm *peerLossMit) handleAck(b []byte, ipp netip.AddrPort, now mono.Time) {
 	}
 
 	srtt := time.Duration(lm.srttMs) * time.Millisecond
-	retransCooldown := max(srtt*85/100, lossMitMinRetransGap)
+	retransCooldown := max(srtt*11/10, lossMitMinRetransGap)
 	retransCopies = 1
 	if rxLoss >= 100 {
 		// Under >=10% forward loss, sending 2x on selective retransmit recovers ~96% in 1 RTT.
@@ -744,18 +765,28 @@ func (lm *peerLossMit) handleData(b []byte, ipp netip.AddrPort, now mono.Time, r
 		lm.resetRxLocked(sessID, seq, now)
 	}
 
+	// Track raw wire copy arrivals for non-retransmitted packets in window (even duplicates)
+	// so we measure true raw channel loss even when small-packet dup masks packet loss.
+	isRetrans := (flags & lossMitFlagRetransmit) != 0
+	advertisedCopies := uint32(1) + uint32((flags&lossMitFlagDupMask)>>lossMitFlagDupShift)
+
 	// O(1) duplicate suppression.
 	slotIdx := seq & lossMitDedupMask
 	if lm.rxSeen[slotIdx] == seq {
+		if !isRetrans && seq >= lm.rxWinStartSeq {
+			lm.rxWinArrivedCopies++
+		}
 		lm.rxMu.Unlock()
 		metricLossMitRxDups.Add(1)
 		return false
 	}
 	lm.rxSeen[slotIdx] = seq
-	// Only count first-transmission arrivals within the current measurement window
-	// so rxLossPermille tracks true underlying channel loss without oscillation or wraparound.
-	if (flags&lossMitFlagRetransmit) == 0 && seq >= lm.rxWinStartSeq {
+	if !isRetrans && seq >= lm.rxWinStartSeq {
 		lm.rxWinUniquePkts++
+		lm.rxWinArrivedCopies++
+		if advertisedCopies > 1 {
+			lm.rxWinDupCopiesSent += advertisedCopies - 1
+		}
 	}
 
 	gapOpened := false
@@ -865,6 +896,8 @@ func (lm *peerLossMit) resetRxLocked(sessID, firstSeq uint32, now mono.Time) {
 	lm.rxBufferedCount = 0
 	lm.rxWinStartSeq = firstSeq
 	lm.rxWinUniquePkts = 0
+	lm.rxWinDupCopiesSent = 0
+	lm.rxWinArrivedCopies = 0
 	lm.rxWinSamples = 0
 	lm.rxWinLastTime = now
 }
@@ -873,18 +906,19 @@ func (lm *peerLossMit) updateLossEstimateLocked(now mono.Time) {
 	if lm.rxHighSeq < lm.rxWinStartSeq {
 		return
 	}
-	expected := lm.rxHighSeq - lm.rxWinStartSeq + 1
+	expectedSeqs := lm.rxHighSeq - lm.rxWinStartSeq + 1
 	// Wait at least 15ms into a window so same-burst packets delivered by Go timers
 	// or UDP GRO aren't falsely counted as lost before the rest of the burst arrives.
 	if lm.rxWinLastTime != 0 && now.Sub(lm.rxWinLastTime) < 15*time.Millisecond {
 		return
 	}
-	if expected < 64 && (lm.rxWinLastTime == 0 || now.Sub(lm.rxWinLastTime) < 500*time.Millisecond || expected < 12) {
+	if expectedSeqs < 48 && (lm.rxWinLastTime == 0 || now.Sub(lm.rxWinLastTime) < 400*time.Millisecond || expectedSeqs < 10) {
 		return
 	}
+	expectedCopies := expectedSeqs + lm.rxWinDupCopiesSent
 	var sample uint32
-	if lm.rxWinUniquePkts < expected {
-		sample = (expected - lm.rxWinUniquePkts) * 1000 / expected
+	if lm.rxWinArrivedCopies < expectedCopies {
+		sample = (expectedCopies - lm.rxWinArrivedCopies) * 1000 / expectedCopies
 	}
 	if lm.rxWinSamples == 0 {
 		lm.rxLossPermille.Store(sample)
@@ -896,6 +930,8 @@ func (lm *peerLossMit) updateLossEstimateLocked(now mono.Time) {
 	lm.rxWinSamples++
 	lm.rxWinStartSeq = lm.rxHighSeq + 1
 	lm.rxWinUniquePkts = 0
+	lm.rxWinDupCopiesSent = 0
+	lm.rxWinArrivedCopies = 0
 	lm.rxWinLastTime = now
 }
 
@@ -961,7 +997,7 @@ func (lm *peerLossMit) buildAckLocked(now mono.Time) (pkt [lossMitAckLen]byte, c
 	lm.rxLastAckSent = now
 
 	// Duplicate ACK packets to survive severe reverse-path loss.
-	copies = lm.dupCopiesForSmall(lm.effectiveLossPermille())
+	copies = lm.dupCopiesForSmall(lm.outboundLossPermille())
 	return pkt, copies
 }
 
@@ -975,7 +1011,7 @@ func (lm *peerLossMit) tickRx(now mono.Time) {
 	lm.txMu.Lock()
 	srtt := time.Duration(lm.srttMs) * time.Millisecond
 	lm.txMu.Unlock()
-	maxHold := min(max(srtt*26/10, lossMitMinHold), lossMitMaxHoldCap)
+	maxHold := min(max(srtt*25/10, lossMitMinHold), lossMitMaxHoldCap)
 
 	lm.rxMu.Lock()
 	dst = lm.rxLastSrc
@@ -1021,12 +1057,12 @@ func (lm *peerLossMit) tickTx(now mono.Time, ap netip.AddrPort) {
 	var copies int
 
 	lm.txMu.Lock()
-	if !lm.shouldUseARQ(lm.effectiveLossPermille()) {
+	if !lm.shouldUseARQ(lm.outboundLossPermille()) {
 		lm.txMu.Unlock()
 		return
 	}
 	srtt := time.Duration(lm.srttMs) * time.Millisecond
-	tlpTimeout := max(srtt*14/10, 65*time.Millisecond)
+	tlpTimeout := max(srtt*14/10, 25*time.Millisecond)
 	copies = 1
 	if lm.peerRxLossPermille.Load() >= 100 {
 		copies = 2
