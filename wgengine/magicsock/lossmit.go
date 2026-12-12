@@ -81,15 +81,18 @@ const (
 	lossMitDedupMask     = lossMitDedupSize - 1
 	lossMitAckBitmapBits = 512
 
-	lossMitGapThreshold  = 3 // tolerate minor natural UDP reordering before fast-retransmitting
-	lossMitMaxRetries    = 3
-	lossMitMaxPktAge     = 350 * time.Millisecond
-	lossMitMinRetransGap = 15 * time.Millisecond
-	lossMitMaxHoldCap    = 200 * time.Millisecond
-	lossMitMinHold       = 35 * time.Millisecond
-	lossMitProbeInterval = 5 * time.Second
-	lossMitTickInterval  = 4 * time.Millisecond
-	lossMitIdleStopAfter = 30 * time.Second
+	lossMitGapThreshold    = 3 // tolerate minor natural UDP reordering before fast-retransmitting
+	lossMitMaxRetries      = 3
+	lossMitMaxPktAge       = 350 * time.Millisecond
+	lossMitMinRetransGap   = 15 * time.Millisecond
+	lossMitMaxHoldCap      = 200 * time.Millisecond
+	lossMitMinHold         = 45 * time.Millisecond
+	lossMitProbeInterval   = 5 * time.Second
+	lossMitTickInterval    = 4 * time.Millisecond
+	lossMitIdleStopAfter   = 30 * time.Second
+	lossMitMaxTrackedAddrs = 8
+	lossMitUnansExpirePkts = 24
+	lossMitUnansExpireDur  = 3 * time.Second
 
 	receiveLossMitName = "ReceiveLossMit"
 )
@@ -184,7 +187,6 @@ type lossMitTxSlot struct {
 	lastRetrans mono.Time
 	retries     uint8
 	acked       bool
-	isSmall     bool
 	pkt         []byte // framed [12B header + WG payload]
 }
 
@@ -200,16 +202,19 @@ type peerLossMit struct {
 	mode      lossMitMode
 	sendUDPFn func(netip.AddrPort, []byte) (bool, error) // optional override for tests; nil uses ep.c.sendUDPStd
 
-	// Peer capability state (direct UDP AddrPort -> capable).
-	capMu            sync.Mutex
-	peerCapable      bool
-	peerAddr         netip.AddrPort
-	peerCaps         atomic.Uint32
-	lastProbeSent    mono.Time
-	lastActivity     mono.Time
-	loggedActiveAddr netip.AddrPort
-	tickerRunning    bool
-	stopCh           chan struct{}
+	// Peer capability state (protected by capMu). Supports simultaneous
+	// dual-stack (IPv4 + IPv6) asymmetric paths without flapping or probe storms.
+	capMu           sync.Mutex
+	txAddr          netip.AddrPort               // last outbound direct UDP addr used by sendBatch
+	verifiedAddrs   map[netip.AddrPort]mono.Time // verified peer addr -> last heard timestamp
+	lastProbeByAddr map[netip.AddrPort]mono.Time // per-addr probe rate limiting
+	loggedActive    map[netip.AddrPort]bool      // log activation once per (peer, addr)
+	peerCaps        atomic.Uint32
+	lastActivity    mono.Time
+	unansweredTx    uint32
+	firstUnansAt    mono.Time
+	tickerRunning   bool
+	stopCh          chan struct{}
 
 	// TX state (protected by txMu).
 	txMu               sync.Mutex
@@ -217,6 +222,7 @@ type peerLossMit struct {
 	txSeq              uint32
 	txRing             [lossMitTxRingSize]lossMitTxSlot
 	txHighAcked        uint32
+	txArqActive        bool          // hysteresis state for auto-mode Tier 2 ARQ
 	peerRxLossPermille atomic.Uint32 // reported by peer's ACK (0..1000)
 	srttMs             int64         // smoothed RTT estimate in ms
 	srttInit           bool
@@ -235,13 +241,12 @@ type peerLossMit struct {
 	rxLastAckSent   mono.Time
 
 	// Inbound loss estimator (protected by rxMu).
-	rxWinStartSeq        uint32
-	rxWinUniquePkts      uint32
-	rxWinDupCopiesSent   uint32 // sum of extra (copies-1) advertised by non-retrans pkts in window
-	rxWinArrivedCopies   uint32 // total non-retrans wire copies received in window (incl. dups)
-	rxWinSamples         uint32
-	rxWinLastTime        mono.Time
-	rxLossPermille       atomic.Uint32 // 0..1000
+	rxWinStartSeq      uint32
+	rxWinDupCopiesSent uint32 // sum of extra (copies-1) advertised by non-retrans pkts in window
+	rxWinArrivedCopies uint32 // total non-retrans wire copies received in window (incl. dups)
+	rxWinSamples       uint32
+	rxWinLastTime      mono.Time
+	rxLossPermille     atomic.Uint32 // 0..1000
 }
 
 func newPeerLossMit(ep *endpoint, mode lossMitMode) *peerLossMit {
@@ -275,7 +280,12 @@ func (lm *peerLossMit) close() {
 		lm.stopCh = nil
 		lm.tickerRunning = false
 	}
-	lm.peerCapable = false
+	lm.txAddr = netip.AddrPort{}
+	clear(lm.verifiedAddrs)
+	clear(lm.lastProbeByAddr)
+	clear(lm.loggedActive)
+	lm.unansweredTx = 0
+	lm.firstUnansAt = 0
 	lm.capMu.Unlock()
 
 	lm.rxMu.Lock()
@@ -316,8 +326,9 @@ func (lm *peerLossMit) tickLoop(stopCh <-chan struct{}) {
 			now := mono.Now()
 			lm.capMu.Lock()
 			idle := lm.lastActivity != 0 && now.Sub(lm.lastActivity) > lossMitIdleStopAfter
-			addr := lm.peerAddr
-			capable := lm.peerCapable
+			txAddr := lm.txAddr
+			txCapable := txAddr.IsValid() && lm.isAddrVerifiedLocked(txAddr)
+			anyCapable := len(lm.verifiedAddrs) > 0
 			if idle {
 				lm.tickerRunning = false
 				lm.stopCh = nil
@@ -326,11 +337,12 @@ func (lm *peerLossMit) tickLoop(stopCh <-chan struct{}) {
 			}
 			lm.capMu.Unlock()
 
-			if !capable || !addr.IsValid() {
-				continue
+			if anyCapable {
+				lm.tickRx(now)
 			}
-			lm.tickRx(now)
-			lm.tickTx(now, addr)
+			if txCapable {
+				lm.tickTx(now, txAddr)
+			}
 		}
 	}
 }
@@ -360,27 +372,97 @@ func (lm *peerLossMit) sendRawUDP(ap netip.AddrPort, b []byte) (bool, error) {
 	return lm.ep.c.sendUDPStd(ap, b)
 }
 
+func evictOldestAddr(m map[netip.AddrPort]mono.Time) {
+	var oldestKey netip.AddrPort
+	var oldestVal mono.Time
+	first := true
+	for k, v := range m {
+		if first || v < oldestVal {
+			oldestKey = k
+			oldestVal = v
+			first = false
+		}
+	}
+	if !first {
+		delete(m, oldestKey)
+	}
+}
+
+func (lm *peerLossMit) isAddrVerifiedLocked(ap netip.AddrPort) bool {
+	_, ok := lm.verifiedAddrs[ap]
+	return ok
+}
+
+func (lm *peerLossMit) markAddrVerifiedLocked(ap netip.AddrPort, now mono.Time) (logNow bool) {
+	if !ap.IsValid() {
+		return false
+	}
+	if lm.verifiedAddrs == nil {
+		lm.verifiedAddrs = make(map[netip.AddrPort]mono.Time, 4)
+	}
+	if _, exists := lm.verifiedAddrs[ap]; !exists && len(lm.verifiedAddrs) >= lossMitMaxTrackedAddrs {
+		evictOldestAddr(lm.verifiedAddrs)
+	}
+	lm.verifiedAddrs[ap] = now
+	lm.lastActivity = now
+	lm.unansweredTx = 0
+	lm.firstUnansAt = 0
+
+	if lm.loggedActive == nil {
+		lm.loggedActive = make(map[netip.AddrPort]bool, 4)
+	}
+	if !lm.loggedActive[ap] {
+		if len(lm.loggedActive) >= lossMitMaxTrackedAddrs*2 {
+			clear(lm.loggedActive)
+		}
+		lm.loggedActive[ap] = true
+		logNow = true
+	}
+	return logNow
+}
+
 func (lm *peerLossMit) maybeProbe(ap netip.AddrPort, now mono.Time) (capable bool) {
 	var needProbe bool
 	var dupProbe int
 	lm.capMu.Lock()
-	if lm.peerAddr != ap {
-		// Peer endpoint changed (e.g. IPv4<->IPv6 or port rebind): re-probe cleanly.
-		lm.peerAddr = ap
-		lm.peerCapable = false
-		lm.lastProbeSent = 0
-	}
-	capable = lm.peerCapable
-	if !capable && (lm.lastProbeSent == 0 || now.Sub(lm.lastProbeSent) >= lossMitProbeInterval) {
-		needProbe = true
-		lm.lastProbeSent = now
-		if lm.mode == lossMitOn {
-			dupProbe = 2
-		} else {
-			dupProbe = 1
+	lm.txAddr = ap
+	lastHeard, ok := lm.verifiedAddrs[ap]
+	if ok {
+		// Downgrade/restart safety: if a previously verified address stops
+		// answering any loss-mitigation frames (e.g. peer restarted on the same
+		// port with unmodified Tailscale), expire it so we fall back to stock WG.
+		if lm.unansweredTx >= lossMitUnansExpirePkts &&
+			lm.firstUnansAt != 0 &&
+			now.Sub(lm.firstUnansAt) >= lossMitUnansExpireDur &&
+			now.Sub(lastHeard) >= lossMitUnansExpireDur {
+			delete(lm.verifiedAddrs, ap)
+			lm.unansweredTx = 0
+			lm.firstUnansAt = 0
+			ok = false
 		}
-	} else if capable {
+	}
+	capable = ok
+	if !capable {
+		if lm.lastProbeByAddr == nil {
+			lm.lastProbeByAddr = make(map[netip.AddrPort]mono.Time, 4)
+		}
+		lastP := lm.lastProbeByAddr[ap]
+		if lastP == 0 || now.Sub(lastP) >= lossMitProbeInterval {
+			if _, exists := lm.lastProbeByAddr[ap]; !exists && len(lm.lastProbeByAddr) >= lossMitMaxTrackedAddrs {
+				evictOldestAddr(lm.lastProbeByAddr)
+			}
+			lm.lastProbeByAddr[ap] = now
+			needProbe = true
+			// Send 2 copies (24B total) so capability negotiation succeeds in
+			// 1 RTT even under severe asymmetric reverse-path loss.
+			dupProbe = 2
+		}
+	} else {
 		lm.lastActivity = now
+		if lm.unansweredTx == 0 {
+			lm.firstUnansAt = now
+		}
+		lm.unansweredTx++
 	}
 	lm.capMu.Unlock()
 
@@ -391,15 +473,6 @@ func (lm *peerLossMit) maybeProbe(ap netip.AddrPort, now mono.Time) (capable boo
 		}
 	}
 	return capable
-}
-
-func (lm *peerLossMit) effectiveLossPermille() uint16 {
-	peerLoss := uint16(lm.peerRxLossPermille.Load())
-	localLoss := uint16(lm.rxLossPermille.Load())
-	if localLoss > peerLoss {
-		return localLoss
-	}
-	return peerLoss
 }
 
 func (lm *peerLossMit) dupCopiesForSmall(lossPermille uint16) int {
@@ -426,23 +499,35 @@ func (lm *peerLossMit) outboundLossPermille() uint16 {
 	return uint16(lm.peerRxLossPermille.Load())
 }
 
-func (lm *peerLossMit) shouldUseARQ(outboundLossPermille uint16) bool {
+func (lm *peerLossMit) shouldUseARQLocked(outboundLossPermille uint16) bool {
 	if lm.mode == lossMitDupOnly {
+		lm.txArqActive = false
 		return false
 	}
 	caps := lm.peerCaps.Load()
 	peerSupportsARQ := (caps & lossMitCapSelectiveAQ) != 0
 	peerForceOn := (caps & lossMitCapForceOn) != 0
 	if !peerSupportsARQ {
+		lm.txArqActive = false
 		return false
 	}
 	if lm.mode == lossMitOn || peerForceOn {
+		lm.txArqActive = true
 		return true
 	}
-	// In auto mode, Tier 1 (small-packet ACK duplication) handles asymmetric/moderate loss
-	// with 0ms reorder hold; engage Tier 2 (bounded selective-ARQ) only when OUR outbound
-	// forward path suffers severe sustained loss (>= 12%) where kernel BBR alone degrades.
-	return outboundLossPermille >= 120
+	// In auto mode, engage Tier 2 bounded selective-ARQ with hysteresis:
+	// engage at >=4% sustained outbound loss (where TCP CUBIC collapses) and
+	// disengage once loss drops below 1.5% (keeping clean paths at 0ms hold).
+	if lm.txArqActive {
+		if outboundLossPermille < 15 {
+			lm.txArqActive = false
+		}
+	} else {
+		if outboundLossPermille >= 40 {
+			lm.txArqActive = true
+		}
+	}
+	return lm.txArqActive
 }
 
 // sendBatch attempts to transmit WireGuard packets in buffs via loss-mitigation
@@ -469,7 +554,7 @@ func (lm *peerLossMit) sendBatch(addr epAddr, buffs [][]byte, offset int) (handl
 	// Use OUR outbound loss rate (as measured and reported back by the peer) so asymmetric
 	// reverse-path loss never needlessly engages forward reorder buffering.
 	outboundLoss := lm.outboundLossPermille()
-	useARQ := lm.shouldUseARQ(outboundLoss)
+	useARQ := lm.shouldUseARQLocked(outboundLoss)
 	smallDup := lm.dupCopiesForSmall(outboundLoss)
 
 	for _, raw := range buffs {
@@ -520,7 +605,6 @@ func (lm *peerLossMit) sendBatch(addr epAddr, buffs [][]byte, offset int) (handl
 			slot.lastRetrans = now
 			slot.retries = 0
 			slot.acked = false
-			slot.isSmall = isSmall
 
 			// Copy into a transient pooled slice so txMu does not need to be held during syscalls.
 			out := getLossMitBuf(totalLen)
@@ -594,16 +678,10 @@ func (lm *peerLossMit) handleProbe(b []byte, ipp netip.AddrPort, now mono.Time, 
 		return
 	}
 	caps := binary.BigEndian.Uint32(b[8:12])
-	var logNow bool
 	lm.capMu.Lock()
-	lm.peerAddr = ipp
 	lm.peerCaps.Store(caps)
-	lm.peerCapable = true
+	logNow := lm.markAddrVerifiedLocked(ipp, now)
 	lm.ensureTickerLocked(now)
-	if lm.loggedActiveAddr != ipp {
-		lm.loggedActiveAddr = ipp
-		logNow = true
-	}
 	lm.capMu.Unlock()
 
 	if logNow {
@@ -635,6 +713,14 @@ func (lm *peerLossMit) handleAck(b []byte, ipp netip.AddrPort, now mono.Time) {
 		off := 14 + w*8
 		bitmap[w] = binary.BigEndian.Uint64(b[off : off+8])
 	}
+
+	lm.capMu.Lock()
+	lm.markAddrVerifiedLocked(ipp, now)
+	retransDst := ipp
+	if lm.txAddr.IsValid() && lm.isAddrVerifiedLocked(lm.txAddr) {
+		retransDst = lm.txAddr
+	}
+	lm.capMu.Unlock()
 
 	var retrans [][]byte
 	var retransCopies int
@@ -674,8 +760,9 @@ func (lm *peerLossMit) handleAck(b []byte, ipp netip.AddrPort, now mono.Time) {
 	srtt := time.Duration(lm.srttMs) * time.Millisecond
 	retransCooldown := max(srtt*11/10, lossMitMinRetransGap)
 	retransCopies = 1
-	if rxLoss >= 100 {
-		// Under >=10% forward loss, sending 2x on selective retransmit recovers ~96% in 1 RTT.
+	if rxLoss >= 50 {
+		// Under >=5% forward loss, sending 2x on selective retransmit recovers >99%
+		// within 1 RTT while adding <=20% overhead, keeping inner TCP CUBIC fast.
 		retransCopies = 2
 	}
 
@@ -720,7 +807,7 @@ func (lm *peerLossMit) handleAck(b []byte, ipp netip.AddrPort, now mono.Time) {
 
 	for _, pkt := range retrans {
 		for range retransCopies {
-			_, _ = lm.sendRawUDP(ipp, pkt)
+			_, _ = lm.sendRawUDP(retransDst, pkt)
 		}
 		metricLossMitTxRetrans.Add(1)
 		putLossMitBuf(pkt)
@@ -741,18 +828,14 @@ func (lm *peerLossMit) handleData(b []byte, ipp netip.AddrPort, now mono.Time, r
 	arqEnabled := (flags & lossMitFlagArqEnabled) != 0
 	bypassReorder := (flags & lossMitFlagBypassReorder) != 0
 
-	// Implicit capability confirmation if we receive a DATA frame directly.
+	// Implicit capability confirmation if we receive a DATA frame directly,
+	// without disturbing txAddr if the peer uses a different IP family.
 	lm.capMu.Lock()
-	if !lm.peerCapable || lm.peerAddr != ipp {
-		lm.peerAddr = ipp
-		lm.peerCapable = true
-		if lm.peerCaps.Load() == 0 {
-			lm.peerCaps.Store(lossMitCapDupSmall | lossMitCapSelectiveAQ)
-		}
-		lm.ensureTickerLocked(now)
-	} else {
-		lm.lastActivity = now
+	if lm.peerCaps.Load() == 0 {
+		lm.peerCaps.Store(lossMitCapDupSmall | lossMitCapSelectiveAQ)
 	}
+	lm.markAddrVerifiedLocked(ipp, now)
+	lm.ensureTickerLocked(now)
 	lm.capMu.Unlock()
 
 	var flushBatch [][]byte
@@ -782,7 +865,6 @@ func (lm *peerLossMit) handleData(b []byte, ipp netip.AddrPort, now mono.Time, r
 	}
 	lm.rxSeen[slotIdx] = seq
 	if !isRetrans && seq >= lm.rxWinStartSeq {
-		lm.rxWinUniquePkts++
 		lm.rxWinArrivedCopies++
 		if advertisedCopies > 1 {
 			lm.rxWinDupCopiesSent += advertisedCopies - 1
@@ -800,7 +882,11 @@ func (lm *peerLossMit) handleData(b []byte, ipp netip.AddrPort, now mono.Time, r
 	lm.rxAckDirty = true
 
 	if !arqEnabled {
-		// Passthrough / dup-only mode: zero copy, zero reorder hold.
+		// Passthrough / dup-only mode: flush any prior buffered packets cleanly,
+		// then deliver immediately with zero copy and zero reorder hold.
+		if lm.rxBufferedCount > 0 {
+			flushBatch = lm.advancePastLocked(lm.rxHighSeq+1, flushBatch)
+		}
 		if seq >= lm.rxNextDeliver {
 			lm.rxNextDeliver = seq + 1
 		}
@@ -895,7 +981,6 @@ func (lm *peerLossMit) resetRxLocked(sessID, firstSeq uint32, now mono.Time) {
 	lm.rxHighSeq = firstSeq
 	lm.rxBufferedCount = 0
 	lm.rxWinStartSeq = firstSeq
-	lm.rxWinUniquePkts = 0
 	lm.rxWinDupCopiesSent = 0
 	lm.rxWinArrivedCopies = 0
 	lm.rxWinSamples = 0
@@ -912,7 +997,7 @@ func (lm *peerLossMit) updateLossEstimateLocked(now mono.Time) {
 	if lm.rxWinLastTime != 0 && now.Sub(lm.rxWinLastTime) < 15*time.Millisecond {
 		return
 	}
-	if expectedSeqs < 48 && (lm.rxWinLastTime == 0 || now.Sub(lm.rxWinLastTime) < 400*time.Millisecond || expectedSeqs < 10) {
+	if expectedSeqs < 48 && (lm.rxWinLastTime == 0 || now.Sub(lm.rxWinLastTime) < 150*time.Millisecond || expectedSeqs < 10) {
 		return
 	}
 	expectedCopies := expectedSeqs + lm.rxWinDupCopiesSent
@@ -929,7 +1014,6 @@ func (lm *peerLossMit) updateLossEstimateLocked(now mono.Time) {
 	}
 	lm.rxWinSamples++
 	lm.rxWinStartSeq = lm.rxHighSeq + 1
-	lm.rxWinUniquePkts = 0
 	lm.rxWinDupCopiesSent = 0
 	lm.rxWinArrivedCopies = 0
 	lm.rxWinLastTime = now
@@ -1011,7 +1095,7 @@ func (lm *peerLossMit) tickRx(now mono.Time) {
 	lm.txMu.Lock()
 	srtt := time.Duration(lm.srttMs) * time.Millisecond
 	lm.txMu.Unlock()
-	maxHold := min(max(srtt*25/10, lossMitMinHold), lossMitMaxHoldCap)
+	maxHold := min(max(srtt*35/10, lossMitMinHold), lossMitMaxHoldCap)
 
 	lm.rxMu.Lock()
 	dst = lm.rxLastSrc
@@ -1057,14 +1141,14 @@ func (lm *peerLossMit) tickTx(now mono.Time, ap netip.AddrPort) {
 	var copies int
 
 	lm.txMu.Lock()
-	if !lm.shouldUseARQ(lm.outboundLossPermille()) {
+	if !lm.shouldUseARQLocked(lm.outboundLossPermille()) {
 		lm.txMu.Unlock()
 		return
 	}
 	srtt := time.Duration(lm.srttMs) * time.Millisecond
 	tlpTimeout := max(srtt*14/10, 25*time.Millisecond)
 	copies = 1
-	if lm.peerRxLossPermille.Load() >= 100 {
+	if lm.peerRxLossPermille.Load() >= 50 {
 		copies = 2
 	}
 

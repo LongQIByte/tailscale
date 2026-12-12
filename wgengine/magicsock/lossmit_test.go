@@ -217,10 +217,10 @@ func TestLossMitNegotiationAndBackwardCompat(t *testing.T) {
 	}
 
 	lmA.capMu.Lock()
-	capA := lmA.peerCapable
+	capA := lmA.isAddrVerifiedLocked(apB)
 	lmA.capMu.Unlock()
 	lmB.capMu.Lock()
-	capB := lmB.peerCapable
+	capB := lmB.isAddrVerifiedLocked(apA)
 	lmB.capMu.Unlock()
 	if !capA || !capB {
 		t.Fatalf("expected both peers capable after probe handshake: capA=%v capB=%v", capA, capB)
@@ -244,14 +244,14 @@ func TestLossMitSelectiveARQAndSmallPacketRecovery(t *testing.T) {
 
 	// Confirm capabilities on both sides.
 	lmA.capMu.Lock()
-	lmA.peerCapable = true
-	lmA.peerAddr = apB
+	lmA.txAddr = apB
+	lmA.markAddrVerifiedLocked(apB, now)
 	lmA.peerCaps.Store(lossMitCapDupSmall | lossMitCapSelectiveAQ | lossMitCapForceOn)
 	lmA.capMu.Unlock()
 
 	lmB.capMu.Lock()
-	lmB.peerCapable = true
-	lmB.peerAddr = apA
+	lmB.txAddr = apA
+	lmB.markAddrVerifiedLocked(apA, now)
 	lmB.peerCaps.Store(lossMitCapDupSmall | lossMitCapSelectiveAQ | lossMitCapForceOn)
 	lmB.capMu.Unlock()
 
@@ -415,5 +415,64 @@ func TestLossMitSessionRestartAndBoundedHold(t *testing.T) {
 	rp = conn.ReceivedPacket{Size: len(pRestart)}
 	if !lm.handleIncoming(pRestart, src, now.Add(time.Second), &rp) {
 		t.Fatalf("after sender restart (new sessionID), seq 1 must deliver immediately")
+	}
+}
+
+func TestLossMitDualStackNoFlapAndDowngradeFallback(t *testing.T) {
+	_, _, lm := makeTestLossMitEndpoint(t, lossMitAuto, nil)
+	var probeCount int
+	lm.sendUDPFn = func(_ netip.AddrPort, b []byte) (bool, error) {
+		if len(b) >= lossMitProbeLen && b[0] == lossMitMagic0 && b[1] == lossMitMagic1 && b[2] == lossMitKindProbe {
+			probeCount++
+		}
+		return true, nil
+	}
+
+	apV6 := netip.MustParseAddrPort("[2001:db8::2]:50002")
+	apV4 := netip.MustParseAddrPort("198.51.100.2:40002")
+	now := mono.Now()
+
+	// 1. Peer replies PROBE_ACK on IPv6 (our outbound bestAddr).
+	probeAck := lm.buildProbe(lossMitKindProbeAck)
+	var rp conn.ReceivedPacket
+	lm.handleIncoming(probeAck[:], apV6, now, &rp)
+
+	// 2. Peer simultaneously sends DATA/PROBE from IPv4 (asymmetric dual-stack).
+	probeV4 := lm.buildProbe(lossMitKindProbe)
+	lm.handleIncoming(probeV4[:], apV4, now.Add(time.Millisecond), &rp)
+
+	// 3. Outbound sendBatch to IPv6 MUST remain handled=true with ZERO extra probes!
+	probeCount = 0
+	buf := make([]byte, packet.GeneveFixedHeaderLength+120)
+	buf[packet.GeneveFixedHeaderLength] = 4
+	for i := range 10 {
+		handled, err := lm.sendBatch(epAddr{ap: apV6}, [][]byte{buf}, packet.GeneveFixedHeaderLength)
+		if !handled || err != nil {
+			t.Fatalf("iter %d: sendBatch on IPv6 after IPv4 RX got handled=%v err=%v, want (true, nil)", i, handled, err)
+		}
+		// Interleave another inbound packet from IPv4.
+		lm.handleIncoming(probeV4[:], apV4, now.Add(time.Duration(i+2)*time.Millisecond), &rp)
+	}
+	if probeCount != 0 {
+		t.Fatalf("dual-stack asymmetric path triggered %d spurious probes, want 0", probeCount)
+	}
+	lm.capMu.Lock()
+	gotTx := lm.txAddr
+	lm.capMu.Unlock()
+	if gotTx != apV6 {
+		t.Fatalf("txAddr was overwritten to %v, want %v", gotTx, apV6)
+	}
+
+	// 4. Same-port downgrade fallback: if peer stops sending any loss-mitigation
+	// frames for > lossMitUnansExpireDur while >= lossMitUnansExpirePkts go
+	// unanswered, maybeProbe must expire apV6 and fall back to stock WireGuard.
+	t0 := now.Add(10 * time.Second)
+	for range lossMitUnansExpirePkts {
+		if !lm.maybeProbe(apV6, t0) {
+			t.Fatalf("expired too early before duration elapsed")
+		}
+	}
+	if lm.maybeProbe(apV6, t0.Add(lossMitUnansExpireDur+100*time.Millisecond)) {
+		t.Fatalf("expected same-port unanswered peer to expire and fall back to stock WG")
 	}
 }
